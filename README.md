@@ -241,3 +241,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 zlib uses the zlib license, which is permissive: you can link it statically without extra conditions for your program.
 The wrapper itself uses the MIT license (file `LICENSE`).
+
+---
+
+🤖 AI model used: Claude Opus 5.6 eXtra
