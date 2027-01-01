@@ -1,13 +1,10 @@
 #pragma once
-// C++17/C++23 RAII wrapper for zlib 1.3.2: one-shot compress/decompress, streaming Deflater/Inflater
+// C++17/C++23 RAII wrapper for zlib 1.4: one-shot compress/decompress, streaming Deflater/Inflater
 // (zlib, gzip or raw deflate format) and .gz files.
 
 #include <zlib.h>
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#include <share.h>
-#include <sys/stat.h>
+#if ZLIB_VERNUM < 0x1400 // GzFile counts on what 1.4 fixed: with an older zlib a cut file looks whole
+#error "zlib-cpp needs zlib 1.4. Another project may have declared an older one first (FetchContent)."
 #endif
 
 #include <algorithm>
@@ -193,37 +190,7 @@ inline int windowBits(Format f)
 inline unexpected<Error> error(const z_stream& s, int z) { return fail(z, z == Z_STREAM_ERROR ? nullptr : s.msg); }
 
 #ifdef _WIN32
-// gzopen_w. Fix: it also copies the name as char for its messages. For a name that does not convert, zlib 1.3.2
-// makes a copy without an end, and the next error reads past it. So for a name outside ASCII zlib gets only the open
-// file, and its messages say "<fd:3>" instead of the name. Needs errno = 0; a bad mode leaves it so.
-inline gzFile open(const wchar_t* path, const char* mode)
-{
-    bool ascii = true;
-    for (const wchar_t* c = path; *c; ++c)
-        ascii = ascii && *c < 128;
-    if (ascii)
-        return gzopen_w(path, mode);
-    if (gzopen_w(L"", mode) || errno != ENOENT) // never opens: zlib checks the mode, then finds no such file
-        return nullptr;
-    int access = 0, exclusive = 0; // what gz_open makes of the mode
-    for (const char* m = mode; *m; ++m)
-        switch (*m) {
-        case 'r': access = _O_RDONLY; break;
-        case 'w': access = _O_WRONLY | _O_CREAT | _O_TRUNC; break;
-        case 'a': access = _O_WRONLY | _O_CREAT | _O_APPEND; break;
-        case 'x': exclusive = _O_EXCL; break;
-        default: break;
-        }
-    if (access == _O_RDONLY)
-        exclusive = 0;
-    int fd = -1;
-    if (_wsopen_s(&fd, path, access | exclusive | _O_BINARY, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0)
-        return nullptr;
-    const gzFile f = gzdopen(fd, mode);
-    if (!f)
-        _close(fd);
-    return f;
-}
+inline gzFile open(const wchar_t* path, const char* mode) { return gzopen_w(path, mode); }
 #else
 inline gzFile open(const char* path, const char* mode) { return gzopen(path, mode); }
 #endif
@@ -450,33 +417,21 @@ public:
         const gzFile f = detail::open(path.c_str(), mode);
         if (!f) // errno was cleared above, so a stale one is never reported; none: a bad mode
             return detail::fail(errno ? Z_ERRNO : Z_STREAM_ERROR);
-        // Fix: zlib 1.3.2 reports a whole file as cut off when its size is a multiple of the read
-        // buffer (it looks for another member before it has seen the end), so take a size that is not.
-        std::error_code noSize; // e.g. a pipe: keeps zlib's default
-        const auto size = std::filesystem::file_size(path, noSize);
-        unsigned buffer = 8192; // zlib's default
-        while (!noSize && size != 0 && size % buffer == 0)
-            ++buffer;
-        gzbuffer(f, buffer);
         return GzFile(f);
     }
 
     // Reads up to buf.size() uncompressed bytes; returns the count, 0 at end of file.
-    // A file cut off in the middle of a gzip stream fails with Z_BUF_ERROR as soon as zlib reaches
-    // the cut, which can be before all the readable bytes were returned. Not every cut is seen: if the
-    // data before it just fills the output buffer (more likely the better it compresses), gzread says
-    // end of file. decompress() sees them all.
+    // A file cut off in the middle of a gzip stream gives its readable bytes, then Z_BUF_ERROR: read until
+    // 0 or an error. Cut to fewer than 4 bytes it is no gzip file for zlib, and comes back as it is.
     Result<std::size_t> read(span<std::uint8_t> buf)
     {
         errno = errno_; // fix: with data to return, zlib reports a read error only in the next call
         const int n = gzread(f_.get(), buf.data(), static_cast<unsigned>(std::min<std::size_t>(buf.size(), INT_MAX)));
-        // zlib sets Z_BUF_ERROR only in the gzread that hits the cut and clears it in the next one
-        // (gzread.c, zlib 1.3.2), so look after every call.
         int code = Z_OK;
         gzerror(f_.get(), &code);
         if (code == Z_ERRNO)
             errno_ = errno;
-        if (n < 0 || code == Z_BUF_ERROR)
+        if (n < 0 || (n == 0 && code == Z_BUF_ERROR)) // fix: for a cut file C says 0, as at the end
             return error();
         return static_cast<std::size_t>(n);
     }
@@ -491,9 +446,8 @@ public:
                 gzerror(f_.get(), &z);
                 if (z == Z_OK) // wrong mode or closed: nothing was taken, stay open
                     return error();
-                // Fix: zlib still points into data, also after a part was written (a full pipe, mode
-                // "N"), and the next gzwrite or gzclose would read on from there. Close while data is
-                // alive, even if making the error throws.
+                // Fix: what zlib did not take is lost, yet a later gzclose can say Z_OK for the file
+                // with the hole. So the file ends here, even if making the error throws.
                 GzFile failed = std::move(*this);
                 return failed.error();
             }

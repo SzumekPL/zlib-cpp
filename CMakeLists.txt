@@ -8,7 +8,7 @@ set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE) # our install rules below put zlib where it cannot clash
 FetchContent_Declare(zlib
     GIT_REPOSITORY https://github.com/madler/zlib.git
-    GIT_TAG        v1.3.2 # .github/upstream-check.sh reads and bumps this line
+    GIT_TAG        v1.4 # .github/upstream-check.sh reads and bumps this line
     GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(zlib)
@@ -42,8 +42,8 @@ target_compile_features(zlib_cpp INTERFACE cxx_std_17)
 
 # cmake --install, then find_package(zlib_cpp CONFIG) + zlib_cpp::zlib_cpp.
 # zlib's own install rules are off; its library goes into our export set under a name of its own,
-# so it never overwrites a system libz in the same prefix.
-set_target_properties(zlibstatic PROPERTIES OUTPUT_NAME zlib_cpp_z)
+# so it never overwrites a system libz in the same prefix. Both properties replace what zlib itself sets.
+set_target_properties(zlibstatic PROPERTIES ARCHIVE_OUTPUT_NAME zlib_cpp_z PUBLIC_HEADER "")
 install(FILES include/zlib.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 # In a subdirectory, so they never overwrite another package's copy of the same headers.
 install(FILES ${zlib_SOURCE_DIR}/zlib.h ${zlib_BINARY_DIR}/zconf.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/zlib_cpp)
