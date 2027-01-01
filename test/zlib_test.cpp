@@ -34,9 +34,8 @@
 
 // The wrapper must behave exactly like the C API, above all on bad input: same data, same Z_* codes.
 // Deliberate differences (fixes), each one asserted below:
-//  1. GzFile::read of a .gz file cut off mid-stream: Z_BUF_ERROR. C: gzread flags it only in the call
-//     that reaches the cut and clears it in the next call, so the usual read-until-0 loop and
-//     gzclose() often miss it. (A cut that gzread never flags is missed by the wrapper too.)
+//  1. GzFile::read of a .gz file cut off mid-stream: Z_BUF_ERROR after the last readable byte. C: gzread
+//     says 0, as at the end of a whole file; only gzerror() and gzclose() tell.
 //  2. GzFile::read/write in the wrong mode, or on a closed or moved-from GzFile: Z_STREAM_ERROR.
 //     C: -1 / 0 with gzerror() saying Z_OK (wrong mode), or a dangling / NULL gzFile.
 //  3. GzFile::open with a bad mode: Z_STREAM_ERROR. C: NULL with errno left as it was (stale).
@@ -50,13 +49,10 @@
 //  8. Not against the C inflate loop (same as it), but against gzread: bytes after the last gzip
 //     member that are no member (e.g. zero padding) give Z_DATA_ERROR. gzread skips them silently,
 //     and with them a next member whose header is damaged.
-//  9. GzFile::read of a whole file whose size is a multiple of 8192, zlib's read buffer: no error.
-//     C (1.3.2): Z_BUF_ERROR from gzerror() with the last data, as if the file were cut off.
-// 10. GzFile after a failed write is closed. C: gzclose() goes on reading the caller's buffer.
-// 11. GzFile::read keeps the errno of a read error that zlib reports one call later.
-// 12. GzFile::open on Windows with a name outside ASCII: errors have a message, with "<fd:3>" for the name. C
-//     (1.3.2) reads past the end of its copy of the name when that does not convert.
-// 13. The message of a Z_STREAM_ERROR is its own. C: strm->msg still has the text of an earlier call.
+//  9. GzFile after a failed write is closed. C: the data it did not take is lost, and gzclose() can still
+//     say Z_OK for the file with the hole.
+// 10. GzFile::read keeps the errno of a read error that zlib reports one call later.
+// 11. The message of a Z_STREAM_ERROR is its own. C: strm->msg still has the text of an earlier call.
 // Not differences, translations: Inflater::write says false where inflate says Z_OK or Z_BUF_ERROR
 // (needs more input) and true for Z_STREAM_END. Deflater::write/flush succeed with no bytes where a
 // repeated deflate call says Z_BUF_ERROR (nothing to do). Error codes are std::error_code: a Z_* code
@@ -69,7 +65,7 @@ using Span = zlib::span<const std::uint8_t>;
 
 namespace {
 
-int compared = 0, errors = 0, fixes = 0, cutFiles = 0, cutsMissedByC = 0;
+int compared = 0, errors = 0, fixes = 0;
 
 constexpr Format badFormat = static_cast<Format>(7);
 constexpr Format formats[] = {Format::zlib, Format::gzip, Format::raw, badFormat};
@@ -147,7 +143,7 @@ zlib::Result<Bytes> ourDeflate(Span in, Format f, int level, std::size_t step)
     return out;
 }
 
-// uncompress() as in uncompr.c (zlib 1.3.2), but with inflateInit2 so it takes gzip and raw too.
+// uncompress() as in uncompr.c (zlib 1.4), but with inflateInit2 so it takes gzip and raw too.
 // gzip: more input after a member's end is the next member, so inflateReset (zlib.h, inflateInit2).
 Raw rawUncompress(Span in, Format f, std::size_t cap)
 {
@@ -371,15 +367,10 @@ void sameGzRead(const fs::path& p)
     Bytes rawData, ourData;
     std::uint8_t buf[1000];
     int n, code = Z_OK;
-    bool sawCut = false; // zlib did flag "unexpected end of file" on the way
-    while ((n = gzread(f, buf, sizeof buf)) > 0) {
+    while ((n = gzread(f, buf, sizeof buf)) > 0)
         rawData.insert(rawData.end(), buf, buf + n);
-        gzerror(f, &code);
-        sawCut |= code == Z_BUF_ERROR;
-    }
     const int readErrno = errno; // what Z_ERRNO from the failing gzread means
-    gzerror(f, &code);
-    sawCut |= code == Z_BUF_ERROR;
+    const std::string rawText = gzerror(f, &code);
     const int rawCode = n < 0 ? code : gzclose(f);
     const int rawErrno2 = n < 0 ? readErrno : errno;
     if (n < 0)
@@ -391,16 +382,13 @@ void sameGzRead(const fs::path& p)
     const auto closed = ours->close();
 
     ++compared;
-    if (sawCut) { // fix 1
-        ++errors, ++fixes, ++cutFiles;
-        cutsMissedByC += rawCode == Z_OK;
-        assert(rawCode == Z_OK || rawCode == Z_BUF_ERROR);
-        assert(!r && r.error().code == zlib::errc::buf_error && !closed && closed.error().code == zlib::errc::buf_error);
-        assert(std::equal(ourData.begin(), ourData.end(), rawData.begin(), rawData.end()) ||
-               ourData.size() < rawData.size());
+    assert(ourData == rawData);
+    assert(r || r.error().message == rawText);
+    if (n == 0 && code == Z_BUF_ERROR) { // fix 1
+        ++errors, ++fixes;
+        assert(rawCode == Z_BUF_ERROR && !r && r.error().code == expect(rawCode) && !closed && closed.error().code == expect(rawCode));
         return;
     }
-    assert(ourData == rawData);
     if (rawCode == Z_OK) {
         assert(r && closed);
         return;
@@ -686,7 +674,7 @@ int main()
         }
     }
 
-    // --- Fix 13: no message from an earlier call ----------------------------------------------------
+    // --- Fix 11: no message from an earlier call ----------------------------------------------------
     {
         Bytes out;
         auto d = zlib::orThrow(zlib::Deflater::create());
@@ -839,7 +827,7 @@ int main()
         writeFile(v, d); // not gzip at all: both copy it through
         sameGzRead(v);
     }
-    // Fix 9: whole files whose size is a multiple of zlib's read buffer.
+    // Whole files whose size is a multiple of zlib's read buffer (zlib 1.3.2 took them for cut ones).
     for (const std::size_t size : {8192, 16384, 24576}) {
         Bytes d;
         std::size_t n = size - 60; // stored (level 0): the file grows byte by byte with the data
@@ -849,23 +837,19 @@ int main()
             assert(w && w->write(d) && w->close());
         } while (fs::file_size(v) < size);
         assert(fs::file_size(v) == size);
-        for (const std::size_t room : {1000, 100000}) {
-            auto r = zlib::GzFile::open(v, "rb");
-            assert(r);
-            Bytes got, buf(room);
-            zlib::Result<std::size_t> k;
-            while ((k = r->read(buf)) && *k > 0)
-                got.insert(got.end(), buf.data(), buf.data() + *k);
-            assert(k && r->close() && got == d);
-        }
+        sameGzRead(v);
+        assert(gzreadBytes(readFile(v), v).data == d);
     }
-    const auto failedWrite = [&](const fs::path& p, std::errc why, const char* mode = "wb") { // fix 10
+    const auto failedWrite = [&](const fs::path& p, std::errc why, const char* mode = "wb") { // fix 9
         auto w = zlib::GzFile::open(p, mode);
         assert(w);
         const auto failed = w->write(noise(70000)), later = w->write(all256), closed = w->close();
         assert(!failed && failed.error().code == why);
         assert(!later && later.error().code == zlib::errc::stream_error);
         assert(!closed && closed.error().code == zlib::errc::stream_error);
+        gzFile f = rawOpen(p, (std::string(mode) + "T").c_str()); // C: the close does not know of the lost data
+        const Bytes d = noise(70000);
+        assert(f && gzwrite(f, d.data(), 70000) < 70000 && gzclose(f) == Z_OK);
         compared += 3, errors += 3, fixes += 2;
     };
     const auto failedClose = [&](const fs::path& p) { // a few bytes stay in zlib's buffer until the close
@@ -883,7 +867,7 @@ int main()
 #ifdef __linux__
     failedWrite("/dev/full", std::errc::no_space_on_device);
     failedClose("/dev/full");
-    { // A pipe takes 64 KiB, then no more (N: do not wait). C's next gzwrite would copy out of bounds.
+    { // A pipe takes 64 KiB, then no more (N: do not wait).
         const fs::path fifo = dir / "fifo";
         assert(mkfifo(fifo.c_str(), 0600) == 0);
         const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
@@ -898,7 +882,7 @@ int main()
         int fd = -1;
         assert(_wsopen_s(&fd, v.c_str(), _O_RDWR | _O_BINARY, _SH_DENYNO, 0) == 0);
         assert(_lseek(fd, 50000, SEEK_SET) == 50000 && _locking(fd, _LK_NBLCK, 1000) == 0);
-        auto r = zlib::GzFile::open(v, "rb"); // fix 11
+        auto r = zlib::GzFile::open(v, "rb"); // fix 10
         assert(r);
         std::uint8_t buf[1000];
         std::size_t got = 0;
@@ -913,7 +897,7 @@ int main()
         failedClose(v);
         _close(fd);
     }
-    { // Fix 12. Without an error C is safe with such a name too, so good files are compared with it.
+    { // A name that the locale cannot write: zlib opens the file, and its messages leave the name out.
         const fs::path p = dir / L"\u017c\u00f3\u0142w \u65e5\u672c.gz";
         assert(zlib::GzFile::open(p, "rb").error().code == std::errc::no_such_file_or_directory);
         for (const char* mode : {"wb", "ab", "wb9", "wbT", "abT", "rwb"})
@@ -926,13 +910,8 @@ int main()
         for (const char* mode : {"", "x", "+", "w+", "wG", "rT"}) // refused before the file is touched
             assert(zlib::GzFile::open(p, mode).error().code == zlib::errc::stream_error);
         assert(!before.empty() && readFile(p) == before);
-        writeFile(p, Span(rawDeflate(noise(5000), Format::gzip, 6).data).first(3000));
-        auto r = zlib::GzFile::open(p, "rb");
-        Bytes buf(100000);
-        const auto cut = r->read(buf);
-        assert(!cut && cut.error().code == zlib::errc::buf_error);
-        assert(cut.error().message.find("<fd:") == 0 && cut.error().message.find(">: unexpected end of file") <= 12);
-        ++compared, ++errors, ++fixes;
+        writeFile(p, Span(rawDeflate(noise(5000), Format::gzip, 6).data).first(3000)); // cut
+        sameGzRead(p);
     }
 #endif
     // Paths and modes that cannot work.
@@ -985,6 +964,5 @@ int main()
     fs::remove_all(dir);
 
     std::printf("compared %d cases, %d of them errors, %d deliberate differences\n", compared, errors, fixes);
-    std::printf("cut .gz files: the C read loop missed the cut in %d of %d\n", cutsMissedByC, cutFiles);
     std::puts("all tests passed");
 }

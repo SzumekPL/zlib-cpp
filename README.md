@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/C%2B%2B-17%20%7C%2023-6366f1?style=flat-square" alt="C++17 and C++23">
-  <img src="https://img.shields.io/badge/zlib-1.3.2-22d3ee?style=flat-square" alt="zlib 1.3.2">
+  <img src="https://img.shields.io/badge/zlib-1.4-22d3ee?style=flat-square" alt="zlib 1.4">
   <img src="https://img.shields.io/badge/wrapper-one%20header-0ea5e9?style=flat-square" alt="the wrapper is one header">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950?style=flat-square" alt="MIT license"></a>
 </p>
@@ -22,13 +22,13 @@
 
 **The zlib you know, without the pain of C.**
 
-A small C++17/C++23 wrapper for [zlib](https://github.com/madler/zlib) 1.3.2, the C library for deflate compression (zlib, gzip and raw deflate formats).
+A small C++17/C++23 wrapper for [zlib](https://github.com/madler/zlib) 1.4, the C library for deflate compression (zlib, gzip and raw deflate formats).
 
 - **Easy:** one line to pack, one line to unpack.
 - **Safe:** `z_stream` and `gzFile` close themselves.
 - **Clear:** errors are values (`std::expected`), or exceptions with `zlib::orThrow`.
 - **Small:** one header, C++17 or C++23.
-- **Tested:** 55359 cases compared with the C library.
+- **Tested:** 55362 cases compared with the C library.
 
 <br clear="right">
 
@@ -146,21 +146,19 @@ values in `std::generic_category()`. Compare them with `std::errc`. `error().mes
 
 ## 🔍 Differences from the C API
 
-The wrapper returns the same results as the C API. The test checks this mostly on bad data: 55359 cases
-(33342 of them end with an error). It compares the output and the error codes with `compress2`, `uncompress`,
+The wrapper returns the same results as the C API. The test checks this mostly on bad data: 55362 cases
+(33418 of them end with an error). It compares the output and the error codes with `compress2`, `uncompress`,
 the `deflate`/`inflate` loops from the `zpipe.c` example (for gzip with `inflateReset` between members, as `zlib.h`
 says), `deflate` with the same flushes, `crc32_z`/`adler32_z` and `gzopen`/`gzread`/`gzwrite`/`gzclose`.
 The differences below are there on purpose. They are fixes:
 
 <details>
-<summary><b>Show all 13 differences</b></summary>
+<summary><b>Show all 11 differences</b></summary>
 <br>
 
-1. **A cut `.gz` file.** `gzread` reports it only in the call that reaches the end of the file, and the next call
-   clears the error. In the test, a normal "read until 0" loop in C did not notice the cut in 580 of 673 files.
-   The wrapper always returns `Z_BUF_ERROR` when zlib reports it. Some cuts zlib does not see at all: this happens
-   when the data before the cut exactly fills the buffer, more often with data that compresses very well.
-   `decompress` on the whole file finds every cut.
+1. **A cut `.gz` file.** `gzread` returns 0, the same as at the end of a whole file. Only `gzerror` and `gzclose`
+   tell that the file is cut. The wrapper gives the bytes that can be read, and then `read` returns `Z_BUF_ERROR`.
+   Neither sees a cut that leaves fewer than 4 bytes: zlib takes such a file for plain data.
 2. **Reading or writing in the wrong mode, after `close()` or on a moved object.** C returns -1 or 0,
    and `gzerror` says `Z_OK` (or the file no longer exists). The wrapper returns `Z_STREAM_ERROR`.
 3. **Wrong `mode` in `open`.** C returns NULL and leaves an old `errno`, which shows the wrong reason.
@@ -176,18 +174,11 @@ The differences below are there on purpose. They are fixes:
 8. **Bytes after the last gzip member that are not a member** (e.g. added zeros): `Z_DATA_ERROR`, the same as
    in an `inflate` loop with `inflateReset`. `gzread` skips them silently, and also skips a next member
    with a damaged header.
-9. **A complete `.gz` file with a size divisible by 8192.** For such a file `gzerror` in zlib 1.3.2 reports
-   `Z_BUF_ERROR`, as if the file was cut. The wrapper chooses another read buffer, so it reads the file correctly.
-   This does not work for pipes, because their size cannot be checked.
-10. **A failed `write`.** In C, `gzclose` still reads the buffer from the failed `gzwrite`, but this buffer may no
-    longer exist. The wrapper closes the file at once, before `write` returns the error. It does the same when only
-    a part was written (a full pipe in mode `N`): in C the next `gzwrite` then copies past the end of the buffer.
-11. **A read error reported late.** `gzread` first gives the data and returns the error only in the next call,
+9. **A failed `write`.** In C the data that `gzwrite` did not take is lost, and `gzclose` can still return `Z_OK` for
+   the file with the hole. The wrapper closes the file at once, and later calls return `Z_STREAM_ERROR`.
+10. **A read error reported late.** `gzread` first gives the data and returns the error only in the next call,
     when `errno` may already be different. The wrapper remembers the right `errno`.
-12. **Windows: a `.gz` file name outside ASCII** (e.g. `żółw.gz`). zlib 1.3.2 does not check if it could convert the
-    name for its messages, and on an error it reads memory past the end of its copy. The wrapper opens such a file
-    itself, and the error text has `<fd:3>` instead of the name.
-13. **The text of `Z_STREAM_ERROR`.** In C, `strm->msg` can then come from an earlier call.
+11. **The text of `Z_STREAM_ERROR`.** In C, `strm->msg` can then come from an earlier call.
     The wrapper gives the text of this error.
 
 </details>
@@ -226,7 +217,7 @@ ctest --test-dir build -C Release --output-on-failure
   GCC and Clang on Ubuntu, MSVC on Windows, in Debug and Release (C++23), GCC in C++17, and GCC with ASan and UBSan.
   After the tests it installs the package and builds `test/consumer` with `find_package`, like another project would.
 - **Upstream** (`.github/workflows/upstream.yml`) checks every Monday if zlib has a newer release tag
-  of the same shape as `GIT_TAG` (`v1.3.2` → `vX.Y.Z`). If yes, it updates `GIT_TAG`, builds, runs the tests and
+  of the same shape as `GIT_TAG` (`v1.4` → `vX.Y`). If yes, it updates `GIT_TAG`, builds, runs the tests and
   opens an issue `Upstream <tag>: tests passed/failed` (one for each release). You can also start it by hand
   (Actions → Upstream → Run workflow).
 
