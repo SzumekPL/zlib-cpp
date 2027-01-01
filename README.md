@@ -217,7 +217,7 @@ ctest --test-dir build -C Release --output-on-failure
   GCC and Clang on Ubuntu, MSVC on Windows, in Debug and Release (C++23), GCC in C++17, and GCC with ASan and UBSan.
   After the tests it installs the package and builds `test/consumer` with `find_package`, like another project would.
 - **Upstream** (`.github/workflows/upstream.yml`) checks every Monday if zlib has a newer release tag
-  of the same shape as `GIT_TAG` (`v1.4` → `vX.Y`). If yes, it updates `GIT_TAG`, builds, runs the tests and
+  (`v1.4` → `v1.4.1`, `v1.5`; not `v1.4.0.1`, a development version). If yes, it updates `GIT_TAG`, builds, runs the tests and
   opens an issue `Upstream <tag>: tests passed/failed` (one for each release). You can also start it by hand
   (Actions → Upstream → Run workflow).
 
